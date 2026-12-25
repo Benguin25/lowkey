@@ -16,7 +16,7 @@ Windows may show a SmartScreen warning because the app isn't code-signed. Choose
 
 ## What it does
 
-- **28 built-in scenes**, drawn live, so there is no loop point
+- **32 built-in scenes**, drawn live, so there is no loop point
 - **Your own files:** mp4, mov, mkv, webm, gif, png, jpg and more, by drag and drop
 - **Music scenes** that follow whatever your PC is playing
 - **Mouse reactions:** fish scatter, lava blobs drift, scenes lean
