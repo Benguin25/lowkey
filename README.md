@@ -21,6 +21,7 @@ Windows may show a SmartScreen warning because the app isn't code-signed. Choose
 - **Music scenes** that follow whatever your PC is playing
 - **Mouse reactions:** fish scatter, lava blobs drift, scenes lean
 - **Multiple monitors:** the same wallpaper on all, one each, or one stretched across
+- **Fits your taskbar:** scenes sit above it and carry on behind it
 - **Shuffle** on startup or on a timer, from everything, favourites, music scenes, or day and night lists
 - **Per-wallpaper** speed, brightness, colour and tint
 - **Sleeps** when windows cover a monitor, when the PC is locked, and (optionally) during fullscreen games

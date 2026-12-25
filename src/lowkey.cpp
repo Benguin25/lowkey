@@ -7,6 +7,7 @@
 #include <windows.h>
 #include <windowsx.h>
 #include <shellapi.h>
+#include <shlobj.h>
 #include <commdlg.h>
 #include <dwmapi.h>
 #include <wtsapi32.h>
@@ -76,7 +77,7 @@ struct Gpu {
         return fn(src, n, nullptr, nullptr, nullptr, entry, target, 0, 0, out, &err);
     }
     ComPtr<ID3D11BlendState> fade;
-    void constants(const float* v, int n) { float c[44] = {}; memcpy(c, v, n * 4); ctx->UpdateSubresource(cb.Get(), 0, nullptr, c, 0, 0); }
+    void constants(const float* v, int n) { float c[48] = {}; memcpy(c, v, n * 4); ctx->UpdateSubresource(cb.Get(), 0, nullptr, c, 0, 0); }
 };
 
 struct Tune { float speed = 1, bright = 1, sat = 1, hue = 0; bool operator==(const Tune& o) const { return speed == o.speed && bright == o.bright && sat == o.sat && hue == o.hue; } };
@@ -258,6 +259,14 @@ struct Shader : Source {
     Shader(UINT W, UINT H) : screenW(W), screenH(H) {}
     Shader* asShader() override { return this; }
     static double hint(const std::string& s, const char* k, double def) { size_t p = s.find(k); return p == std::string::npos ? def : atof(s.c_str() + p + strlen(k)); }
+    // Taskbar: smooth scenes shrink to the free area, chunky pixel scenes slide up by whole pixels so they stay crisp.
+    // Either way the scene carries on behind the bar, which is see-through on Windows 11.
+    RECT bar = {};                                         // screen pixels taken on each side
+    void frame(float& fw, float& fh, float& ox, float& oy) const {
+        float kx = (float)w / screenW, ky = (float)h / screenH; fw = (float)w; fh = (float)h; ox = oy = 0;
+        if (pixelated) { oy = -ceilf(bar.bottom * ky - 0.01f); return; }
+        ox = floorf(bar.left * kx); oy = floorf(bar.top * ky); fw -= ox + floorf(bar.right * kx); fh -= oy + floorf(bar.bottom * ky);
+    }
     float mouse[3] = {}; const Beat* beat = nullptr; bool wantsMouse = false, wantsAudio = false;
     static std::string text(const wstring& path) {
         std::string body;
@@ -284,11 +293,11 @@ struct Shader : Source {
         step = 1 / std::min(240.0, std::max(1.0, hint(body, "// fps:", 30)));
         pixelated = scale >= 3;
         std::string src =
-            "cbuffer C : register(b0) { float2 iResolution; float iTime; float iBeat; float4 iMouse; float4 iAudio; float4 iSpec[8]; };\n"
+            "cbuffer C : register(b0) { float2 iResolution; float iTime; float iBeat; float4 iMouse; float4 iAudio; float4 iSpec[8]; float2 iOrigin; };\n"
             "float iPulse() { return lerp(pow(saturate(1 - frac(iBeat)), 2.5), iAudio.x, iAudio.w); }\n"                                  // 1 on the beat, falling to 0
             "float iBand(float i) { i = clamp(floor(i), 0, 31); float r = i - 4 * floor(i / 4); float4 v = iSpec[(int)(i / 4)]; return r < 0.5 ? v.x : r < 1.5 ? v.y : r < 2.5 ? v.z : v.w; }\n"   // spectrum, bass to treble
             "float2 iLean() { return (iMouse.xy / iResolution * 2 - 1) * float2(1, -1) * iMouse.z; }\n#line 1\n" + body +
-                          "\nfloat4 ps(float4 p : SV_Position) : SV_Target { return mainImage(p.xy); }\n";
+                          "\nfloat4 ps(float4 p : SV_Position) : SV_Target { return mainImage(p.xy - iOrigin); }\n";
         ComPtr<ID3DBlob> b;
         if (FAILED(g.compile(src.data(), src.size(), "ps", "ps_4_0", &b)) || FAILED(g.dev->CreatePixelShader(b->GetBufferPointer(), b->GetBufferSize(), nullptr, &ps))) return false;
         w = std::max(1u, (UINT)(screenW / scale)); h = std::max(1u, (UINT)(screenH / scale));
@@ -300,9 +309,9 @@ struct Shader : Source {
     }
     void show(Gpu& g) override {
         ID3D11ShaderResourceView* none = nullptr; g.ctx->PSSetShaderResources(0, 1, &none);
-        float c[44] = {(float)w, (float)h, (float)t, (float)fmod(t * 128 / 60, 4096.0), mouse[0], mouse[1], mouse[2], 0};
+        float fw, fh, ox, oy; frame(fw, fh, ox, oy); float c[48] = {fw, fh, (float)t, (float)fmod(t * 128 / 60, 4096.0), mouse[0] - ox, mouse[1] - oy, mouse[2], 0}; c[44] = ox; c[45] = oy;
         if (beat) { c[3] = (float)fmod(beat->count, 4096.0); c[8] = beat->punch; c[9] = beat->mid; c[10] = beat->high; c[11] = beat->live; memcpy(c + 12, beat->spec, sizeof beat->spec); }
-        g.constants(c, 44);
+        g.constants(c, 48);
         D3D11_VIEWPORT vp = {0, 0, (float)w, (float)h, 0, 1}; g.ctx->RSSetViewports(1, &vp);
         g.ctx->OMSetRenderTargets(1, rtv.GetAddressOf(), nullptr);
         g.ctx->PSSetShader(ps.Get(), nullptr, 0); g.ctx->Draw(3, 0);
@@ -347,7 +356,7 @@ static bool initGpu(Gpu& g) {
     g.dev->CreatePixelShader(p->GetBufferPointer(), p->GetBufferSize(), nullptr, &g.ps);
     ComPtr<ID3DBlob> y; if (SUCCEEDED(g.compile(QUAD, sizeof QUAD - 1, "psYuv", "ps_4_0", &y))) g.dev->CreatePixelShader(y->GetBufferPointer(), y->GetBufferSize(), nullptr, &g.psYuv);
     D3D11_BLEND_DESC bl = {}; bl.RenderTarget[0] = {TRUE, D3D11_BLEND_BLEND_FACTOR, D3D11_BLEND_INV_BLEND_FACTOR, D3D11_BLEND_OP_ADD, D3D11_BLEND_ONE, D3D11_BLEND_ZERO, D3D11_BLEND_OP_ADD, D3D11_COLOR_WRITE_ENABLE_ALL}; g.dev->CreateBlendState(&bl, &g.fade);
-    D3D11_BUFFER_DESC bd = {176, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0}; g.dev->CreateBuffer(&bd, nullptr, &g.cb);
+    D3D11_BUFFER_DESC bd = {192, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER, 0, 0, 0}; g.dev->CreateBuffer(&bd, nullptr, &g.cb);
     D3D11_SAMPLER_DESC sd = {}; sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP; sd.MaxLOD = D3D11_FLOAT32_MAX; sd.ComparisonFunc = D3D11_COMPARISON_NEVER; sd.MaxAnisotropy = 1;
     sd.Filter = D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT; g.dev->CreateSamplerState(&sd, &g.linear);
     sd.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT; g.dev->CreateSamplerState(&sd, &g.point);
@@ -399,6 +408,11 @@ static void keepFrame(Gpu& g, Screen& s, Source& old) {              // remember
     if (FAILED(g.dev->CreateTexture2D(&d, nullptr, &t)) || FAILED(g.dev->CreateShaderResourceView(t.Get(), nullptr, &v)) || FAILED(g.dev->CreateRenderTargetView(t.Get(), nullptr, &r))) return;
     place(g, r.Get(), s, old); g.ctx->OMSetRenderTargets(0, nullptr, nullptr); s.fromTex = t; s.fromSrv = v;
 }
+static RECT barOf(const Screen& s, bool span) {                       // how much of each edge the taskbar covers
+    auto one = [](const Screen& s) { RECT b = {s.work.left - s.rc.left, s.work.top - s.rc.top, s.rc.right - s.work.right, s.rc.bottom - s.work.bottom}; for (LONG* v : {&b.left, &b.top, &b.right, &b.bottom}) if (*v < 0 || *v > 300) *v = 0; return b; };
+    if (!span) return one(s);
+    RECT b = {}; for (auto o : screens) if (o->rc.bottom == desk.bottom) b.bottom = std::max(b.bottom, one(*o).bottom); return b;
+}
 static wstring stamp(const wstring& p) { WIN32_FILE_ATTRIBUTE_DATA a; if (p == BUILTIN || !GetFileAttributesExW(p.c_str(), GetFileExInfoStandard, &a)) return L""; return L"|" + std::to_wstring(a.ftLastWriteTime.dwLowDateTime); }
 static void renderLoop() {
     Gpu g; Audio audio; vector<Source*> src; vector<wstring> key; bool lost = false;
@@ -424,6 +438,7 @@ static void renderLoop() {
             Screen& s = *screens[i]; const wstring& p = want[i]; int own = -1; s.src = -1;
             if (isShader(p) && !span[i] && reactMouse && screens.size() > 1 && Shader::usesMouse(Shader::code(Shader::text(p)))) own = (int)i;        // the cursor is on one monitor, so each gets its own copy
             wstring k = p + stamp(p) + (isShader(p) && span[i] ? L"|span" : L"") + (own >= 0 ? L"|m" + std::to_wstring(own) : L"");
+            RECT bar = barOf(s, span[i]); if (isShader(p)) k += L"|" + std::to_wstring(bar.left) + L"," + std::to_wstring(bar.top) + L"," + std::to_wstring(bar.right) + L"," + std::to_wstring(bar.bottom);
             for (size_t j = 0; j < key.size(); j++) if (key[j] == k) s.src = (int)j;        // same wallpaper: share one decoder
             if (s.src < 0) {
                 Source* n = nullptr;
@@ -433,7 +448,7 @@ static void renderLoop() {
                         UINT W = 0, H = 0;
                         if (span[i]) { W = desk.right - desk.left; H = desk.bottom - desk.top; }
                         else for (auto o : screens) if (own < 0 || o == &s) { W = std::max<UINT>(W, o->rc.right - o->rc.left); H = std::max<UINT>(H, o->rc.bottom - o->rc.top); }
-                        n = new Shader(W, H);
+                        auto sh = new Shader(W, H); sh->bar = bar; n = sh;
                     } else if (isImage(p)) n = new Picture; else n = new Video;
                     if (!n->open(g, p)) { delete n; n = nullptr; PostMessageW(mainWnd, WM_FAILED, i, 0); } else n->screen = own;
                 }
@@ -741,6 +756,9 @@ static LRESULT CALLBACK mainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_CREATE: RegisterPowerSettingNotification(h, &displayState, DEVICE_NOTIFY_WINDOW_HANDLE); WTSRegisterSessionNotification(h, NOTIFY_FOR_THIS_SESSION); return 0;
     case WM_TRAY: if (l == WM_RBUTTONUP) menu(); else if (l == WM_LBUTTONUP) showUI(); return 0;
     case WM_DISPLAYCHANGE: SetTimer(h, 2, 800, nullptr); return 0;
+    case WM_SETTINGCHANGE:                                    // taskbar moved, resized or set to auto-hide
+        if (w == SPI_SETWORKAREA) { bool moved = false; for (auto s : screens) { MONITORINFO i = {sizeof i}; if (GetMonitorInfoW(MonitorFromRect(&s->rc, MONITOR_DEFAULTTONEAREST), &i) && !EqualRect(&i.rcWork, &s->work)) moved = true; } if (moved) SetTimer(h, 2, 800, nullptr); }
+        return 0;
     case WM_REBUILD: SetTimer(h, 2, 1500, nullptr); return 0;
     case WM_TIMER:
         if (w == 2) rebuild();
@@ -777,6 +795,21 @@ static LRESULT CALLBACK mainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     }
     return DefWindowProcW(h, m, w, l);
 }
+static void fixPins(const wstring& home) {                 // a taskbar pin made for Drift.exe should open Lowkey.exe
+    wchar_t ad[MAX_PATH]; if (!GetEnvironmentVariableW(L"APPDATA", ad, MAX_PATH)) return;
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    wstring dir = wstring(ad) + L"\\Microsoft\\Internet Explorer\\Quick Launch\\User Pinned\\TaskBar\\", was = home + L"Drift.exe", to = home + L"Lowkey.exe"; WIN32_FIND_DATAW f; HANDLE h = FindFirstFileW((dir + L"*.lnk").c_str(), &f);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            ComPtr<IShellLinkW> l; ComPtr<IPersistFile> p; wchar_t at[1024] = {}; wstring lnk = dir + f.cFileName;
+            if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&l))) || FAILED(l.As(&p)) || FAILED(p->Load(lnk.c_str(), STGM_READWRITE)) || FAILED(l->GetPath(at, 1024, nullptr, SLGP_RAWPATH)) || _wcsicmp(at, was.c_str())) continue;
+            l->SetPath(to.c_str()); l->SetWorkingDirectory(home.c_str()); l->SetIconLocation(to.c_str(), 0); l->SetDescription(L"Lowkey");
+            if (SUCCEEDED(p->Save(lnk.c_str(), TRUE))) SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW | SHCNF_FLUSH, lnk.c_str(), nullptr);
+        } while (FindNextFileW(h, &f));
+        FindClose(h);
+    }
+    CoUninitialize();
+}
 static void fromDrift(const wstring& home) {               // the app used to be called Drift: bring its settings and startup entry along
     wstring was = home + L"drift.ini", to = home + L"lowkey.ini"; HANDLE f = CreateFileW(was.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
     if (f != INVALID_HANDLE_VALUE) {
@@ -798,7 +831,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
             if (CopyFileW(me.c_str(), (home + L"Lowkey.exe").c_str(), FALSE)) {
                 WIN32_FIND_DATAW f; wstring from = home + L"update\\"; HANDLE h = FindFirstFileW((from + L"*").c_str(), &f);            // new and improved scenes that need this version
                 if (h != INVALID_HANDLE_VALUE) { do { if (!(f.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) MoveFileExW((from + f.cFileName).c_str(), (home + L"wallpapers\\" + f.cFileName).c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED); } while (FindNextFileW(h, &f)); FindClose(h); RemoveDirectoryW(from.c_str()); }
-                fromDrift(home); ShellExecuteW(nullptr, L"open", (home + L"Lowkey.exe").c_str(), nullptr, home.c_str(), SW_SHOW); return 0;
+                fromDrift(home); fixPins(home); ShellExecuteW(nullptr, L"open", (home + L"Lowkey.exe").c_str(), nullptr, home.c_str(), SW_SHOW); return 0;
             }
             Sleep(200);
         }

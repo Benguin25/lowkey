@@ -22,7 +22,7 @@ float3 shade(float2 p, float t)
 {
     float3 c = lerp(float3(0.015, 0.095, 0.215), float3(0.10, 0.50, 0.66), pow(saturate(p.y / 270), 1.3));
     for (int r = 0; r < 5; r++) { float x = p.x - (-190 + r * 92 + 22 * sin(t * 0.13 + r * 2)) + (270 - p.y) * 0.42; c += float3(0.10, 0.17, 0.16) * saturate(1 - abs(x) / (9 + (270 - p.y) * 0.10)) * saturate(p.y / 230) * (0.55 + 0.45 * sin(t * 0.5 + r * 1.7)); }
-    float ca = n2(float2(p.x / 17 + t * 0.5, p.y / 6 - t * 0.2)); if (p.y > 256) c += 0.22 * step(0.55, ca);
+    float ca = n2(float2(p.x / 17 + t * 0.5, p.y / 6 - t * 0.2)); if (p.y > 249) c += 0.22 * step(0.55, ca);
     for (int i = 0; i < 3; i++)
     {
         float s = 4 + i * 1.5; float2 b = floor(float2(p.x + i * 233, p.y) / s); float x = b.x * s, g = 60 - i * 19 + 44 * pow(n1(x / 58 + i * 6), 2) + 7 * n1(x / 11 + i); float3 sea = float3(0.045, 0.235, 0.36);
