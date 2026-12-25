@@ -3,3 +3,4 @@ Lowkey.exe
 *.ini
 *.zip
 *.mp4
+!download/Lowkey.zip

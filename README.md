@@ -8,7 +8,7 @@ Lowkey is a small native app with no browser engine. It decodes video on the GPU
 
 ## Install
 
-1. Download **Lowkey.zip** from the [latest release](https://github.com/Benguin25/lowkey/releases/latest).
+1. **[Download Lowkey.zip](https://github.com/Benguin25/lowkey/raw/main/download/Lowkey.zip)**.
 2. Unzip it somewhere permanent, then run `Lowkey.exe`.
 3. Pick a wallpaper. Lowkey lives in the system tray, sometimes behind the `^` arrow.
 
