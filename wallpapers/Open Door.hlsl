@@ -1,6 +1,7 @@
 // Open Door - there's a door in the field and it's morning on the other side
 // scale: 1.5
 // fps: 15
+// tags: painted, nature
 float h1(float n) { return frac(sin(n * 127.1 + 3.7) * 43758.5453); }
 float h2(float2 p) { return frac(sin(dot(p, float2(127.1, 311.7))) * 43758.5453); }
 float n1(float x) { float i = floor(x), f = x - i; f = f * f * (3 - 2 * f); return lerp(h1(i), h1(i + 1), f); }

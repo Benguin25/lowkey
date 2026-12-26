@@ -1,6 +1,7 @@
 // Example custom wallpaper. Edit it, then pick it again from the tray menu.
 // scale: 2     (render at 1/2 resolution; higher = lighter)
 // fps: 30
+// tags: cozy, minimal
 // You get: iResolution (pixels), iTime (seconds)
 //   iMouse.xy = cursor position in pixels, iMouse.z = 1 while it's on this monitor, iLean() = -1..1 from the centre
 //   iPulse() = 1 on each beat, fading to 0;  iBeat = beats so far;  iBand(0..31) = how loud, bass to treble

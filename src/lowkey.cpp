@@ -592,7 +592,7 @@ static void stopRender() {
 static void teardown() { stopRender(); for (auto s : screens) { if (IsWindow(s->hwnd)) DestroyWindow(s->hwnd); delete s; } screens.clear(); }
 static void startRender() { checkVisibility(); quitRender = false; ResetEvent(wake); renderThread = CreateThread(nullptr, 0, renderMain, nullptr, 0, nullptr); }
 struct Note { bool fav = false, day = false, night = false; Tune tune; };        // what the user said about one wallpaper
-static std::map<wstring, Note> notes; static int dayFrom = 7, nightFrom = 19, pool;           // pool: shuffle from 0 everything, 1 favourites, 2 day/night lists, 3 music scenes
+static std::map<wstring, Note> notes; static int dayFrom = 7, nightFrom = 19, pool;           // pool: shuffle from 0 everything, 1 favourites, 2 day/night lists, 3 music scenes, 4 a saved filter
 static wstring noteKey(const wstring& p) { wstring k = p == BUILTIN ? p : p.substr(p.find_last_of(L"\\/") + 1); for (auto& c : k) { c = towlower(c); if (c == L'=' || c == L'[' || c == L']' || c == L';') c = L'_'; } return k; }
 static Note& note(const wstring& p) {
     wstring k = noteKey(p); auto i = notes.find(k); if (i != notes.end()) return i->second;
@@ -689,7 +689,55 @@ static void armShuffle() { shuffleAt = shuffle > 1 ? GetTickCount64() + shuffle 
 static bool isMusic(const wstring& p) {       // does this scene follow the music? remembered per version of the file
     if (!isShader(p)) return false; static std::map<wstring, bool> known; wstring k = p + stamp(p); auto i = known.find(k); return i != known.end() ? i->second : known[k] = Shader::usesAudio(Shader::code(Shader::text(p)));
 }
-static bool inPool(const wstring& p) { if (!pool) return true; if (pool == 3) return isMusic(p); const Note& n = note(p); return pool == 1 ? n.fav : isNight() ? n.night : n.day; }
+// ---- filters: type + favourite/day/night + tags + search words, all of which must fit
+static wstring prettyName(const wstring& p);
+static wstring lower(wstring s) { CharLowerBuffW(&s[0], (DWORD)s.size()); return s; }
+static vector<wstring> splitTags(const wstring& s) {
+    vector<wstring> v; wstring w; for (wchar_t c : lower(s) + L",") if (c == L',') { while (!w.empty() && w.back() == L' ') w.pop_back(); if (!w.empty() && w != L"-" && std::find(v.begin(), v.end(), w) == v.end()) v.push_back(w); w.clear(); } else if (c >= L' ' && c != L'|' && c != L'"' && (c != L' ' || !w.empty())) w += c; return v;
+}
+static wstring joinTags(const vector<wstring>& v) { wstring o; for (auto& t : v) o += (o.empty() ? L"" : L",") + t; return o; }
+struct Info { bool scene = false, music = false, video = false, image = false; vector<wstring> tags; wstring words; };       // what the filters know about one wallpaper
+static wstring tagFile() { return dir + L"wallpapers\\tags.ini"; }
+static Info info(const wstring& p) {
+    static std::map<wstring, std::pair<wstring, wstring>> known;                                                                // a scene's own description and "// tags:", per version of the file
+    Info n; n.scene = isShader(p); n.music = isMusic(p); n.video = isVideo(p) || ext(p) == L".gif"; n.image = isImage(p) && !n.video; wstring about, tags;
+    if (n.scene) {
+        wstring k = p + stamp(p); auto i = known.find(k);
+        if (i == known.end()) {
+            std::string b = Shader::text(p), a = b.substr(0, b.find('\n')), t; size_t at = b.find("// tags:"); if (at != std::string::npos && at < 2000) t = b.substr(at + 8, b.find('\n', at) - at - 8);
+            if (Shader::usesMouse(Shader::code(b))) t += ",mouse"; auto w = [](const std::string& s) { wstring o; for (char c : s) if ((unsigned char)c >= 32) o += (wchar_t)(unsigned char)c; return o; }; i = known.insert({k, {w(a), w(t)}}).first;
+        }
+        about = i->second.first; tags = i->second.second;
+    }
+    wchar_t b[1024]; GetPrivateProfileStringW(L"tags", noteKey(p).c_str(), L"", b, 1024, tagFile().c_str()); if (*b) tags = b;       // tags the user edited win
+    n.tags = splitTags(tags); n.words = L" " + lower(prettyName(p) + L" " + about + L" " + joinTags(n.tags)) + (n.scene ? L" live scene" : n.video ? L" video" : L" image picture photo still") + (n.music ? L" music" : L"") + (ext(p) == L".gif" ? L" gif" : L"");
+    if (std::find(n.tags.begin(), n.tags.end(), L"blocky") != n.tags.end()) n.words += L" minecraft mc";
+    for (auto& c : n.words) if (c == L',' || c == L'-' || c == L'/' || c == L'.' || c == L'(') c = L' '; return n;
+}
+static void saveTags(const wstring& p, const vector<wstring>& v) {
+    wstring f = tagFile(); if (GetFileAttributesW(f.c_str()) == INVALID_FILE_ATTRIBUTES) { HANDLE h = CreateFileW(f.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, 0, nullptr); if (h != INVALID_HANDLE_VALUE) { DWORD n; WriteFile(h, L"\uFEFF[tags]\r\n", 18, &n, nullptr); CloseHandle(h); } }     // a BOM makes Windows keep it Unicode
+    WritePrivateProfileStringW(L"tags", noteKey(p).c_str(), v.empty() ? L"-" : joinTags(v).c_str(), f.c_str());
+}
+static wstring tagName(wstring t) { if (t == L"mouse") return L"Reacts to mouse"; if (!t.empty()) CharUpperBuffW(&t[0], 1); return t; }
+struct Filter {
+    int type = 0; bool own[3] = {}; vector<wstring> tags; wstring find;         // type: 0 all, 1 live scenes, 2 music, 3 videos, 4 images. own: favourite, day, night
+    bool any() const { return type || own[0] || own[1] || own[2] || !tags.empty() || !find.empty(); }
+    bool has(const wstring& t) const { return std::find(tags.begin(), tags.end(), t) != tags.end(); }
+    void flip(const wstring& t) { auto i = std::find(tags.begin(), tags.end(), t); if (i == tags.end()) tags.push_back(t); else tags.erase(i); }
+    bool match(const Info& n, const Note& o) const {
+        if ((type == 1 && !n.scene) || (type == 2 && !n.music) || (type == 3 && !n.video) || (type == 4 && !n.image) || (own[0] && !o.fav) || (own[1] && !o.day) || (own[2] && !o.night)) return false;
+        for (auto& t : tags) if (std::find(n.tags.begin(), n.tags.end(), t) == n.tags.end()) return false;
+        wstring w; for (wchar_t c : lower(find) + L" ") if (c == L' ' || c == L'-') { if (!w.empty() && n.words.find(L" " + w) == wstring::npos) return false; w.clear(); } else w += c; return true;
+    }
+    wstring name() const {
+        static const wchar_t *T[] = {L"", L"Live scenes", L"Music", L"Videos", L"Images"}, *O[] = {L"Favourites", L"Day", L"Night"}; wstring o; auto add = [&](const wstring& s) { o += (o.empty() ? L"" : L" + ") + s; };
+        if (type) add(T[type]); for (int i = 0; i < 3; i++) if (own[i]) add(O[i]); for (auto& t : tags) add(tagName(t)); if (!find.empty()) add(L"\u201C" + find + L"\u201D"); return o;
+    }
+    wstring pack() const { return std::to_wstring(type) + L"|" + std::to_wstring(own[0] + own[1] * 2 + own[2] * 4) + L"|" + joinTags(tags) + L"|" + find; }
+    void unpack(const wstring& s) { vector<wstring> v(1); for (wchar_t c : s) if (c == L'|') v.push_back(L""); else v.back() += c; *this = Filter(); if (v.size() != 4) return; type = std::max(0, std::min(4, _wtoi(v[0].c_str()))); int o = _wtoi(v[1].c_str()); for (int i = 0; i < 3; i++) own[i] = o >> i & 1; tags = splitTags(v[2]); find = v[3]; }
+};
+static Filter poolFilter;                       // shuffle from 4: a filter the user picked
+static bool inPool(const wstring& p) { if (!pool) return true; if (pool == 4) return poolFilter.match(info(p), note(p)); if (pool == 3) return isMusic(p); const Note& n = note(p); return pool == 1 ? n.fav : isNight() ? n.night : n.day; }
 static vector<wstring> poolFiles() { vector<wstring> a = library(), v; for (auto& p : a) if (inPool(p)) v.push_back(p); return v.empty() ? a : v; }
 static wstring draw1(const vector<wstring>& avoid) {     // deal from a shuffled deck, so everything shows once before anything repeats
     auto in = [](const vector<wstring>& v, const wstring& p) { for (auto& x : v) if (!_wcsicmp(x.c_str(), p.c_str())) return true; return false; };
@@ -762,7 +810,13 @@ static LRESULT CALLBACK mainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_REBUILD: SetTimer(h, 2, 1500, nullptr); return 0;
     case WM_TIMER:
         if (w == 2) rebuild();
-        else if (w == 5) { KillTimer(h, 5); DeleteFileW((dir + L"Lowkey update.exe").c_str()); DeleteFileW((dir + L"Drift update.exe").c_str()); }
+        else if (w == 5) { KillTimer(h, 5); DeleteFileW((dir + L"Lowkey update.exe").c_str()); DeleteFileW((dir + L"Drift update.exe").c_str()); SetTimer(h, 6, 5000, nullptr); }
+        else if (w == 6) {                          // an update put next to the app installs itself, once it has finished copying
+            static ULONGLONG seen; static bool ran; WIN32_FILE_ATTRIBUTE_DATA a, me; wstring f = dir + L"Lowkey update.exe"; if (!GetFileAttributesExW(f.c_str(), GetFileExInfoStandard, &a)) { seen = 0; return 0; }
+            ULONGLONG k = ((ULONGLONG)a.ftLastWriteTime.dwHighDateTime << 32 | a.ftLastWriteTime.dwLowDateTime) + a.nFileSizeLow + 1; if (k != seen) { seen = k; return 0; }
+            if (GetFileAttributesExW(exePath().c_str(), GetFileExInfoStandard, &me) && me.nFileSizeLow == a.nFileSizeLow && !CompareFileTime(&me.ftLastWriteTime, &a.ftLastWriteTime)) { DeleteFileW(f.c_str()); return 0; }       // it's the one we just installed
+            if (!ran) { ran = true; ShellExecuteW(nullptr, L"open", f.c_str(), ui ? nullptr : L"--quiet", dir.c_str(), SW_SHOW); }
+        }
         else {
             if (w == 3) KillTimer(h, 3);
             bool gone = false; for (auto s : screens) if (!IsWindow(s->hwnd)) gone = true;
@@ -779,7 +833,7 @@ static LRESULT CALLBACK mainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     case WM_COPYDATA: { auto c = (COPYDATASTRUCT*)l; if (c->dwData == 1 && c->cbData >= 2 && c->cbData < 4096) addFiles({wstring((wchar_t*)c->lpData, c->cbData / 2)}); else if (c->dwData == 2) PostMessageW(h, WM_TRAY, 0, WM_LBUTTONUP); return TRUE; }
     case WM_ADDED: {
-        auto j = (AddTask*)l; if (ui) { if (ui->adding) ui->adding--; ui->reload(); }
+        auto j = (AddTask*)l; if (ui) { if (ui->adding) ui->adding--; if (!j->out.empty()) ui->flt = Filter(); ui->reload(); }
         if (j->out.size() == 1) choose(mode == 1 && ui && screens.size() > 1 ? ui->sel : -1, j->out[0]);      // one file: use it right away
         if (j->bad && ui) ui->say(j->bad == 1 ? L"One file couldn't be added. Lowkey takes videos, GIFs, images and .hlsl scenes." : L"Some files couldn't be added. Lowkey takes videos, GIFs, images and .hlsl scenes.");
         delete j; return 0;
@@ -831,7 +885,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
             if (CopyFileW(me.c_str(), (home + L"Lowkey.exe").c_str(), FALSE)) {
                 WIN32_FIND_DATAW f; wstring from = home + L"update\\"; HANDLE h = FindFirstFileW((from + L"*").c_str(), &f);            // new and improved scenes that need this version
                 if (h != INVALID_HANDLE_VALUE) { do { if (!(f.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) MoveFileExW((from + f.cFileName).c_str(), (home + L"wallpapers\\" + f.cFileName).c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED); } while (FindNextFileW(h, &f)); FindClose(h); RemoveDirectoryW(from.c_str()); }
-                fromDrift(home); fixPins(home); ShellExecuteW(nullptr, L"open", (home + L"Lowkey.exe").c_str(), nullptr, home.c_str(), SW_SHOW); return 0;
+                fromDrift(home); fixPins(home); ShellExecuteW(nullptr, L"open", (home + L"Lowkey.exe").c_str(), wcsstr(GetCommandLineW(), L"--quiet") ? L"--quiet" : nullptr, home.c_str(), SW_SHOW); return 0;
             }
             Sleep(200);
         }
@@ -852,7 +906,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     CreateDirectoryW((dir + L"wallpapers").c_str(), nullptr);
     bool first = GetFileAttributesW(ini.c_str()) == INVALID_FILE_ATTRIBUTES;
     if (first) { HANDLE f = CreateFileW(ini.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, 0, nullptr); if (f != INVALID_HANDLE_VALUE) { DWORD n; WriteFile(f, "\xFF\xFE", 2, &n, nullptr); CloseHandle(f); } }
-    common = getS(L"lowkey", L"wallpaper", BUILTIN); if (common != BUILTIN && GetFileAttributesW(common.c_str()) == INVALID_FILE_ATTRIBUTES) common = BUILTIN; mode = std::max(0, std::min(2, _wtoi(getS(L"lowkey", L"mode", L"0").c_str()))); limit30 = getB(L"limit30", false); reactAudio = getB(L"music", true); reactMouse = getB(L"mouse", true); fades = getB(L"fades", true); pool = std::max(0, std::min(3, _wtoi(getS(L"lowkey", L"shuffleFrom", L"0").c_str())));
+    common = getS(L"lowkey", L"wallpaper", BUILTIN); if (common != BUILTIN && GetFileAttributesW(common.c_str()) == INVALID_FILE_ATTRIBUTES) common = BUILTIN; mode = std::max(0, std::min(2, _wtoi(getS(L"lowkey", L"mode", L"0").c_str()))); limit30 = getB(L"limit30", false); reactAudio = getB(L"music", true); reactMouse = getB(L"mouse", true); fades = getB(L"fades", true); pool = std::max(0, std::min(4, _wtoi(getS(L"lowkey", L"shuffleFrom", L"0").c_str()))); poolFilter.unpack(getS(L"lowkey", L"shuffleFilter", L"")); if (pool == 4 && !poolFilter.any()) pool = 0;
     dayFrom = std::max(0, std::min(23, _wtoi(getS(L"lowkey", L"dayFrom", L"7").c_str()))); nightFrom = std::max(0, std::min(23, _wtoi(getS(L"lowkey", L"nightFrom", L"19").c_str()))); pauseCovered = getB(L"sleepCovered", true); pauseGames = getB(L"sleepGames", true);
     InitializeCriticalSection(&pathLock);
     wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);

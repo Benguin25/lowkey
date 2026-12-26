@@ -1,6 +1,7 @@
 // Blocky Night - the built-in Lowkey wallpaper
 // scale: 4
 // fps: 30
+// tags: blocky, pixel, cozy
 float hash(float n) { return frac(sin(n * 127.1) * 43758.5453); }
 float hash2(float2 p) { return frac(sin(dot(p, float2(127.1, 311.7))) * 43758.5453); }
 float noise1(float x) { float i = floor(x), f = x - i; f = f * f * (3 - 2 * f); return lerp(hash(i), hash(i + 1), f); }

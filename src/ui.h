@@ -8,10 +8,10 @@
 #define WM_DPICHANGED 0x02E0
 #endif
 static const UINT TW = 480, TH = 270;                   // thumbnail size
-enum { H_NONE, H_CARD, H_REMOVE, H_ADD, H_FOLDER, H_MODE, H_MON, H_TOGGLE, H_PAUSE, H_SHUF, H_SHUFNOW, H_TAB, H_FX, H_SLIDE, H_RESET, H_VIEW, H_STAR, H_POOL, H_UPDATE };
+enum { H_NONE, H_CARD, H_REMOVE, H_ADD, H_FOLDER, H_MODE, H_MON, H_TOGGLE, H_PAUSE, H_SHUF, H_SHUFNOW, H_TAB, H_FX, H_SLIDE, H_RESET, H_VIEW, H_STAR, H_POOL, H_UPDATE, H_SEARCH, H_CHIP, H_MORE, H_CLEAR };
 static const int SHUF[] = {0, 1, 5, 15, 30, 60}; static const wchar_t* SHUFN[] = {L"Off", L"Startup", L"5 min", L"15 min", L"30 min", L"1 hour"};
 
-struct Card { wstring path, title, kind; vector<UINT32> px; bool dirty = false; int state = 0; Tune tune; bool music = false; ComPtr<ID2D1Bitmap> bmp; };  // state 0 loading, 1 ok, -1 failed
+struct Card { wstring path, title, kind; vector<UINT32> px; bool dirty = false; int state = 0; Tune tune; Info info; bool seen = false; ComPtr<ID2D1Bitmap> bmp; };  // state 0 loading, 1 ok, -1 failed
 static wstring hourName(int h) { return std::to_wstring(h % 12 ? h % 12 : 12) + (h < 12 ? L" AM" : L" PM"); }
 struct Hit { D2D1_RECT_F r; int id, i; };
 
@@ -76,7 +76,7 @@ struct Thumbs {
             }
             int todo = -1; wstring p;
             EnterCriticalSection(&cs);
-            for (size_t i = 0; i < cards->size() && todo < 0; i++) if (!(*cards)[i].state) { todo = (int)i; p = (*cards)[i].path; }
+            for (int pass = 0; pass < 2; pass++) for (size_t i = 0; i < cards->size() && todo < 0; i++) if (!(*cards)[i].state && (pass || (*cards)[i].seen)) { todo = (int)i; p = (*cards)[i].path; }       // what's on screen first
             LeaveCriticalSection(&cs);
             if (todo < 0) { WaitForSingleObject(ev, INFINITE); continue; }
             Source* s = openFor(g, p); bool ok = s && grab(g, *s, rtv.Get(), rt.Get(), st.Get(), todo, true); delete s;
@@ -113,7 +113,7 @@ struct UI {
     ComPtr<ID2D1Factory> d2; ComPtr<IDWriteFactory> dw; ComPtr<ID2D1HwndRenderTarget> rt; ComPtr<ID2D1SolidColorBrush> br;
     ComPtr<IDWriteTextFormat> fTitle, fBody, fBold, fSmall;
     vector<Card> cards; Thumbs thumbs; vector<Hit> hits; int hotId = 0, hotI = 0, sel = 0, focus = -1; bool down = false, tracking = false, dropping = false;
-    float scroll = 0, scrollTo = 0, maxScroll = 0, tog[4] = {}, fx[3] = {}, gridTop = 0; int tab = 0, filter = 0, drag = -1; vector<int> view; D2D1_RECT_F track[4] = {}; int cols = 1; float cardH = 1; int adding = 0;
+    float scroll = 0, scrollTo = 0, maxScroll = 0, tog[4] = {}, fx[3] = {}, gridTop = 0; int tab = 0, drag = -1; Filter flt; bool typing = false, swallow = false; int naming = -1; wstring name; struct Chip { wstring label, tag; int own; }; vector<Chip> chips; int fits = 0; vector<int> view; D2D1_RECT_F track[4] = {}; int cols = 1; float cardH = 1; int adding = 0;
     wstring toast; double toastEnd = 0; double lastTick = 0;
 
     static D2D1_COLOR_F rgb(UINT c, float a = 1) { return D2D1::ColorF(c, a); }
@@ -184,11 +184,39 @@ struct UI {
         for (auto& p : library()) {
             Card c; c.path = p; c.title = prettyName(p); c.kind = kindOf(p);
             for (auto& o : old) if (o.path == p && o.state) { c = std::move(o); break; }
-            c.tune = note(p).tune; c.music = isMusic(p); if (isShader(p)) c.kind = c.music ? L"Music" : L"Live scene";
+            c.tune = note(p).tune; c.info = info(p); if (isShader(p)) c.kind = c.info.music ? L"Music" : L"Live scene";
             cards.push_back(std::move(c));
         }
         focus = -1; thumbs.start(h, &cards); redraw();
     }
+    float wide(const wstring& s, IDWriteTextFormat* f) { ComPtr<IDWriteTextLayout> l; DWRITE_TEXT_METRICS m = {}; if (SUCCEEDED(dw->CreateTextLayout(s.c_str(), (UINT32)s.size(), f, 2000, 40, &l))) l->GetMetrics(&m); return ceilf(m.widthIncludingTrailingWhitespace); }
+    vector<wstring> allTags() { std::map<wstring, int> n; for (auto& c : cards) for (auto& t : c.info.tags) n[t]++; vector<std::pair<int, wstring>> v; for (auto& i : n) v.push_back({-i.second, i.first}); std::sort(v.begin(), v.end()); vector<wstring> o; for (auto& i : v) o.push_back(i.second); return o; }       // most used first
+    void refilter() { focus = -1; scroll = scrollTo = 0; redraw(); }
+    bool chipOn(const Chip& c) { return c.own >= 0 ? flt.own[c.own] : flt.has(c.tag); }
+    void flipChip(int i) { if (i < 0 || i >= (int)chips.size()) return; if (chips[i].own >= 0) flt.own[chips[i].own] = !flt.own[chips[i].own]; else flt.flip(chips[i].tag); refilter(); }
+    int countWith(const Chip& c) { Filter f = flt; if (c.own >= 0) f.own[c.own] = true; else if (!f.has(c.tag)) f.tags.push_back(c.tag); int n = 0; for (auto& k : cards) n += f.match(k.info, note(k.path)); return n; }
+    void setTag(int i, const wstring& t) { auto v = cards[i].info.tags; auto a = std::find(v.begin(), v.end(), t); if (a == v.end()) v.push_back(t); else v.erase(a); saveTags(cards[i].path, v); cards[i].info = info(cards[i].path); bag.clear(); redraw(); }
+    void endNaming(bool keep) { int i = naming; naming = -1; if (keep && i >= 0 && i < (int)cards.size()) for (auto& t : splitTags(name)) if (std::find(cards[i].info.tags.begin(), cards[i].info.tags.end(), t) == cards[i].info.tags.end()) { setTag(i, t); say(L"Tagged " + cards[i].title + L" \u201C" + tagName(t) + L"\u201D."); } name.clear(); redraw(); }
+    void paintSearch(float x, float y, float w) {
+        bool nm = naming >= 0 && naming < (int)cards.size(), on = typing || nm; wstring lead = nm ? L"New tag: " : L"", v = nm ? name : flt.find; box(x, y, w, 32, 9, on || hot(H_SEARCH) ? 0x272A37 : PANEL); if (on) ring(x + .5f, y + .5f, w - 1, 31, 9, ACC, 1.2f);
+        rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(x + 16, y + 14.5f), 4.6f, 4.6f), b(on ? ACC : DIM), 1.5f); line(x + 19.5f, y + 18, x + 23, y + 21.5f, on ? ACC : DIM, 1.5f);
+        float tx = x + 32, tw = w - 42 - (v.empty() || nm ? 0 : 20); hit(x, y, w, 32, H_SEARCH);
+        if (v.empty() && !on) text(L"Search or just start typing", fSmall.Get(), tx, y, tw, 31, DIM);
+        else { if (nm) { text(lead, fSmall.Get(), tx, y, 60, 31, ACC); tx += 54; tw -= 54; } float full = wide(v, fSmall.Get()), off = std::max(0.f, full + 3 - tw); rt->PushAxisAlignedClip(D2D1::RectF(tx, y, tx + tw, y + 32), D2D1_ANTIALIAS_MODE_ALIASED); text(v, fSmall.Get(), tx - off, y, full + 8, 31, TXT); if (on) line(tx - off + full + 1.5f, y + 8, tx - off + full + 1.5f, y + 24, ACC, 1.3f); rt->PopAxisAlignedClip(); }
+        if (!v.empty() && !nm) { float cx = x + w - 16, cy = y + 16; UINT c = hot(H_CLEAR, 1) ? TXT : DIM; line(cx - 4, cy - 4, cx + 4, cy + 4, c, 1.5f); line(cx + 4, cy - 4, cx - 4, cy + 4, c, 1.5f); hit(cx - 12, y, 26, 32, H_CLEAR, 1); }
+    }
+    void paintChips(float x, float y, float end) {
+        static const wchar_t* O[] = {L"Favourites", L"Day list", L"Night list"}; chips.clear(); for (int i = 0; i < 3; i++) chips.push_back({O[i], L"", i}); for (auto& t : allTags()) chips.push_back({tagName(t), t, -1});
+        if (flt.any()) { float w = 58; end -= w; bool o = hot(H_CLEAR, 0); text(L"Clear all", fSmall.Get(), end, y, w, 32, o ? TXT : ACC, 2); hit(end, y, w, 32, H_CLEAR, 0); end -= 10; }
+        vector<float> ws; float sum = 0; for (auto& c : chips) { ws.push_back(wide(c.label, fSmall.Get()) + 22); sum += ws.back() + 6; }
+        fits = 0; float room = sum - 6 <= end - x ? end : end - 84; for (float at = x; fits < (int)chips.size() && at + ws[fits] <= room; fits++) at += ws[fits] + 6;
+        int hidden = 0; for (int i = 0; i < (int)chips.size(); i++) {
+            bool on = chipOn(chips[i]); if (i >= fits) { hidden += on; continue; } bool none = !on && !countWith(chips[i]);
+            box(x, y + 2, ws[i], 28, 14, on ? ACC : hot(H_CHIP, i) ? 0x333748 : PANEL); text(chips[i].label, fSmall.Get(), x, y + 2, ws[i], 27, on ? INK : none ? 0x5F647A : TXT, 1); hit(x, y + 2, ws[i], 28, H_CHIP, i); x += ws[i] + 6;
+        }
+        if (fits < (int)chips.size()) { wstring s = hidden ? L"More (" + std::to_wstring(hidden) + L")" : L"More"; float w = wide(s, fSmall.Get()) + 34; box(x, y + 2, w, 28, 14, hidden ? ACC : hot(H_MORE) ? 0x333748 : PANEL); text(s, fSmall.Get(), x + 11, y + 2, w - 28, 27, hidden ? INK : TXT); UINT c = hidden ? INK : DIM; line(x + w - 19, y + 14, x + w - 15, y + 18, c, 1.5f); line(x + w - 15, y + 18, x + w - 11, y + 14, c, 1.5f); hit(x, y + 2, w, 28, H_MORE); }
+    }
+    void moreMenu() { HMENU m = CreatePopupMenu(); for (int i = fits; i < (int)chips.size(); i++) AppendMenuW(m, MF_STRING | (chipOn(chips[i]) ? MF_CHECKED : 0), i + 1, chips[i].label.c_str()); POINT p; GetCursorPos(&p); int id = TrackPopupMenu(m, TPM_RETURNCMD, p.x, p.y, 0, h, nullptr); DestroyMenu(m); if (id) flipChip(id - 1); }
     void redraw() { if (h) InvalidateRect(h, nullptr, FALSE); }
     void say(const wstring& s) { toast = s; toastEnd = now() + 5; if (h) SetTimer(h, 2, 5100, nullptr); redraw(); }
 
@@ -272,13 +300,13 @@ struct UI {
         if (target()) {
             rt->BeginDraw(); rt->SetTransform(D2D1::Matrix3x2F::Identity()); rt->Clear(rgb(BG)); hits.clear();
             D2D1_SIZE_F z = rt->GetSize(); W = z.width; H = z.height; const float P = 24, SW = 300, TOPH = 312;
-            float y = P + TOPH + 16, y2 = y + 43; gridTop = y2 + 45;
-            view.clear(); for (int i = 0; i < (int)cards.size(); i++) { const Note& n = note(cards[i].path); if (!filter || (filter == 1 ? n.fav : filter == 2 ? cards[i].music : filter == 3 ? isVideo(cards[i].path) || ext(cards[i].path) == L".gif" : filter == 4 ? n.day : n.night)) view.push_back(i); }
+            float y = P + TOPH + 16, yc = y + 43, y2 = yc + 41; gridTop = y2 + 45;
+            view.clear(); for (int i = 0; i < (int)cards.size(); i++) if (flt.match(cards[i].info, note(cards[i].path))) view.push_back(i);
             // library grid first, so the header can sit on top of scrolled cards
             float gw = W - P * 2, gap = 16; cols = std::max(2, (int)((gw + gap) / (218 + gap))); float cw = (gw - gap * (cols - 1)) / cols, ih = cw * 9 / 16; cardH = ih + 52;
-            int total = (int)view.size() + (filter ? 0 : 1), rows = (total + cols - 1) / cols; maxScroll = std::max(0.0f, rows * cardH + 8 - (H - gridTop)); scrollTo = std::min(scrollTo, maxScroll); scroll = std::min(scroll, maxScroll);
+            int total = (int)view.size() + (flt.any() ? 0 : 1), rows = (total + cols - 1) / cols; maxScroll = std::max(0.0f, rows * cardH + 8 - (H - gridTop)); scrollTo = std::min(scrollTo, maxScroll); scroll = std::min(scroll, maxScroll);
             rt->PushAxisAlignedClip(D2D1::RectF(0, gridTop - 4, W, H), D2D1_ANTIALIAS_MODE_ALIASED);
-            if (!total) text(filter == 1 ? L"No favourites yet. Hover a wallpaper and click its star." : filter == 2 ? L"No music scenes in your library." : filter == 3 ? L"No videos yet. Drag one onto this window to add it." : filter == 4 ? L"Nothing on the day list yet. Right-click a wallpaper to add it." : L"Nothing on the night list yet. Right-click a wallpaper to add it.", fBody.Get(), P, gridTop + 30, gw, 30, DIM, 1);
+            if (!total) { bool lone = flt.name() == L"Favourites", day = flt.name() == L"Day", night = flt.name() == L"Night"; text(lone ? L"No favourites yet. Hover a wallpaper and click its star." : day || night ? (day ? L"Nothing on the day list yet. Right-click a wallpaper to add it." : L"Nothing on the night list yet. Right-click a wallpaper to add it.") : L"Nothing matches " + flt.name() + L".", fBody.Get(), P, gridTop + 30, gw, 30, DIM, 1); }
             for (int at = 0; at < total; at++) {
                 float x = P + (at % cols) * (cw + gap), cy = gridTop + (at / cols) * cardH - scroll; if (cy > H || cy + cardH < gridTop - 4) continue;
                 float vis0 = std::max(cy, gridTop - 4);
@@ -288,7 +316,7 @@ struct UI {
                     text(adding ? L"Adding..." : L"Add or drop files here", fSmall.Get(), x, my + 18, cw, 20, DIM, 1); hit(x, vis0, cw, cy + ih - vis0, H_ADD, 1); continue;
                 }
                 int i = view[at]; const Note& nt = note(cards[i].path); Card& c = cards[i]; bool o = hot(H_CARD, i) || hot(H_REMOVE, i) || hot(H_STAR, i), cur = (mode == 1 && screens.size() > 1) ? sel < (int)screens.size() && !_wcsicmp(screens[sel]->path.c_str(), c.path.c_str()) : !_wcsicmp(common.c_str(), c.path.c_str());
-                ID2D1Bitmap* bm = image(i); box(x, cy, cw, ih, 10, PANEL);
+                c.seen = true; ID2D1Bitmap* bm = image(i); box(x, cy, cw, ih, 10, PANEL);
                 if (bm) picture(bm, x, cy, cw, ih, 10, 0, 0, (float)TW, (float)TH);
                 else text(c.state < 0 ? L"Windows can't play this file" : L"Loading...", fSmall.Get(), x + 8, cy, cw - 16, ih, DIM, 1);
                 if (cur) ring(x - 1.5f, cy - 1.5f, cw + 3, ih + 3, 11.5f, ACC, 3); else if (o || focus == at) ring(x, cy, cw, ih, 10, 0xFFFFFF, focus == at ? 2.f : 1.5f, 0.7f);
@@ -296,20 +324,21 @@ struct UI {
                 if (cur) { box(x + cw - 32, cy + ih - 32, 22, 22, 11, ACC); line(x + cw - 26, cy + ih - 21, x + cw - 22.5f, cy + ih - 17, INK, 2); line(x + cw - 22.5f, cy + ih - 17, x + cw - 16, cy + ih - 25, INK, 2); }
                 if (o && c.path != BUILTIN) { float rx = x + cw - 34, ry = cy + 8; box(rx, ry, 26, 26, 8, 0x000000, hot(H_REMOVE, i) ? 0.9f : 0.6f); line(rx + 9, ry + 9, rx + 17, ry + 17, 0xFFFFFF, 1.6f); line(rx + 17, ry + 9, rx + 9, ry + 17, 0xFFFFFF, 1.6f); if (ry >= gridTop - 4) hit(rx, ry, 26, 26, H_REMOVE, i); }
                 if (o || nt.fav) { float rx = x + 8, ry = cy + 8; box(rx, ry, 26, 26, 8, 0x000000, hot(H_STAR, i) ? 0.9f : 0.6f); star(rx + 13, ry + 13.5f, 7.5f, nt.fav ? 0xFFC857 : 0xFFFFFF, nt.fav); if (ry >= gridTop - 4) hit(rx, ry, 26, 26, H_STAR, i); }
-                if (!filter && (nt.day || nt.night)) { wstring s = nt.day && nt.night ? L"Day + Night" : nt.day ? L"Day" : L"Night"; float tw = nt.day && nt.night ? 80.f : 46.f; box(x + 8, cy + ih - 28, tw, 20, 6, 0x000000, 0.6f); text(s, fSmall.Get(), x + 8, cy + ih - 29, tw, 20, 0xFFFFFF, 1); }
+                if (!flt.own[1] && !flt.own[2] && (nt.day || nt.night)) { wstring s = nt.day && nt.night ? L"Day + Night" : nt.day ? L"Day" : L"Night"; float tw = nt.day && nt.night ? 80.f : 46.f; box(x + 8, cy + ih - 28, tw, 20, 6, 0x000000, 0.6f); text(s, fSmall.Get(), x + 8, cy + ih - 29, tw, 20, 0xFFFFFF, 1); }
                 text(c.title, fBody.Get(), x + 2, cy + ih + 6, cw - 80, 22, TXT); text(c.kind, fSmall.Get(), x + cw - 78, cy + ih + 6, 76, 22, DIM, 2);
             }
             rt->PopAxisAlignedClip();
             if (maxScroll > 0) { float tr = H - gridTop - 8, bh = std::max(30.0f, tr * (H - gridTop) / (H - gridTop + maxScroll)); box(W - 9, gridTop + (tr - bh) * scroll / maxScroll, 4, bh, 2, 0x5A5F75); }
             paintMonitors(P, P, W - P * 3 - SW + 6, TOPH); paintSettings(W - P - SW, P, SW, TOPH);
-            segs(P + 3, y + 1, {L"All", L"Favourites", L"Music", L"Videos", L"Day", L"Night"}, {46, 82, 58, 60, 48, 54}, filter, H_VIEW, false, PANEL);
+            segs(P + 3, y + 1, {L"All", L"Live scenes", L"Music", L"Videos", L"Images"}, {46, 86, 58, 62, 62}, flt.type, H_VIEW, false, PANEL); paintSearch(P, yc, 214); paintChips(P + 226, yc, W - P);
             button(W - P - 140, y, 140, H_ADD, L"Add wallpaper", true); button(W - P - 140 - 122, y, 112, H_FOLDER, L"Open folder", false); if (updateReady) button(W - P - 262 - 136, y, 126, H_UPDATE, L"Install update", false);
             {
                 text(L"Shuffle", fSmall.Get(), P + 2, y2, 50, 32, hot(H_SHUFNOW) ? ACC : DIM); hit(P, y2, 52, 32, H_SHUFNOW); int on = 0; for (int i = 0; i < 6; i++) if (shuffle == SHUF[i]) on = i;
                 segs(P + 57, y2, vector<const wchar_t*>(SHUFN, SHUFN + 6), {48, 56, 48, 52, 52, 54}, on, H_SHUF, on > 0, PANEL);
-                float px = P + 57 + 310 + 14; text(L"from", fSmall.Get(), px, y2, 32, 32, DIM); px += 36; const wchar_t* pn = pool == 0 ? L"Everything" : pool == 1 ? L"Favourites" : pool == 3 ? L"Music scenes" : L"Day and night lists"; float pw = pool == 2 ? 146.f : pool == 3 ? 118.f : 108.f;
+                float px = P + 57 + 310 + 14; text(L"from", fSmall.Get(), px, y2, 32, 32, DIM); px += 36; wstring poolName = poolFilter.name(); const wchar_t* pn = pool == 0 ? L"Everything" : pool == 1 ? L"Favourites" : pool == 3 ? L"Music scenes" : pool == 4 ? poolName.c_str() : L"Day and night lists"; float pw = pool == 4 ? std::min(230.f, wide(poolName, fSmall.Get()) + 38) : pool == 2 ? 146.f : pool == 3 ? 118.f : 108.f;
                 box(px, y2, pw, 32, 9, hot(H_POOL) ? 0x333748 : PANEL); text(pn, fSmall.Get(), px + 12, y2, pw - 34, 32, TXT); line(px + pw - 19, y2 + 14, px + pw - 15, y2 + 18, DIM, 1.5f); line(px + pw - 15, y2 + 18, px + pw - 11, y2 + 14, DIM, 1.5f); hit(px, y2, pw, 32, H_POOL); px += pw + 14;
                 if (pool == 2 && W - P - px > 150) text(isNight() ? L"Night until " + hourName(dayFrom) : L"Day until " + hourName(nightFrom), fSmall.Get(), px, y2, W - P - px, 32, DIM);
+                else if (flt.any() && W - P - px > 90) text(std::to_wstring(view.size()) + L" of " + std::to_wstring(cards.size()) + L" shown", fSmall.Get(), px, y2, W - P - px, 32, DIM, 2);
             }
             if (dropping) ring(6, 6, W - 12, H - 12, 12, ACC, 2);
             if (now() < toastEnd) { float tw = std::min(W - 48, 560.0f); box((W - tw) / 2, H - 62, tw, 42, 10, 0x343849); text(toast, fBody.Get(), (W - tw) / 2 + 16, H - 62, tw - 32, 42, TXT, 1); }
@@ -350,20 +379,22 @@ struct UI {
     void cardMenu(int i) {
         const Note& n = note(cards[i].path); HMENU m = CreatePopupMenu(); AppendMenuW(m, MF_STRING, 1, L"Use this wallpaper"); AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(m, MF_STRING | (n.fav ? MF_CHECKED : 0), 2, L"Favourite"); AppendMenuW(m, MF_STRING | (n.day ? MF_CHECKED : 0), 3, L"On the day list"); AppendMenuW(m, MF_STRING | (n.night ? MF_CHECKED : 0), 4, L"On the night list");
+        HMENU g = CreatePopupMenu(); auto tags = allTags(); for (size_t k = 0; k < tags.size(); k++) AppendMenuW(g, MF_STRING | (std::find(cards[i].info.tags.begin(), cards[i].info.tags.end(), tags[k]) != cards[i].info.tags.end() ? MF_CHECKED : 0), 100 + k, tagName(tags[k]).c_str()); if (!tags.empty()) AppendMenuW(g, MF_SEPARATOR, 0, nullptr); AppendMenuW(g, MF_STRING, 99, L"New tag..."); AppendMenuW(m, MF_POPUP, (UINT_PTR)g, L"Tags");
         if (cards[i].path != BUILTIN) { AppendMenuW(m, MF_SEPARATOR, 0, nullptr); AppendMenuW(m, MF_STRING, 5, L"Remove..."); }
-        POINT p; GetCursorPos(&p); int id = TrackPopupMenu(m, TPM_RETURNCMD, p.x, p.y, 0, h, nullptr); DestroyMenu(m); if (id == 1) apply(i); else if (id >= 2 && id <= 4) toggleNote(i, id - 2); else if (id == 5) remove(i);
+        POINT p; GetCursorPos(&p); int id = TrackPopupMenu(m, TPM_RETURNCMD, p.x, p.y, 0, h, nullptr); DestroyMenu(m); if (id == 1) apply(i); else if (id >= 2 && id <= 4) toggleNote(i, id - 2); else if (id == 5) remove(i); else if (id == 99) { typing = false; naming = i; name.clear(); redraw(); } else if (id >= 100) setTag(i, tags[id - 100]);
     }
     void poolMenu() {
         HMENU m = CreatePopupMenu(), d = CreatePopupMenu(), n = CreatePopupMenu(); const wchar_t* t[] = {L"Everything", L"Favourites", L"Music scenes", L"Day and night lists"}; const int v[] = {0, 1, 3, 2}; for (int i = 0; i < 4; i++) AppendMenuW(m, MF_STRING | (pool == v[i] ? MF_CHECKED : 0), v[i] + 1, t[i]);
         for (int k = 5; k <= 11; k++) AppendMenuW(d, MF_STRING | (dayFrom == k ? MF_CHECKED : 0), 100 + k, hourName(k).c_str()); for (int k = 16; k <= 23; k++) AppendMenuW(n, MF_STRING | (nightFrom == k ? MF_CHECKED : 0), 200 + k, hourName(k).c_str());
+        wstring now = L"Only what's showing: " + flt.name(), kept = poolFilter.name(); if (pool == 4) AppendMenuW(m, MF_STRING | MF_CHECKED, 5, kept.c_str()); if (flt.any() && !view.empty() && (pool != 4 || kept != flt.name())) AppendMenuW(m, MF_STRING, 6, now.c_str()); else if (!flt.any()) AppendMenuW(m, MF_STRING | MF_GRAYED, 0, L"Any filter: pick some first, then choose it here");
         AppendMenuW(m, MF_SEPARATOR, 0, nullptr); AppendMenuW(m, MF_POPUP, (UINT_PTR)d, L"Day starts at"); AppendMenuW(m, MF_POPUP, (UINT_PTR)n, L"Night starts at");
         POINT p; GetCursorPos(&p); int id = TrackPopupMenu(m, TPM_RETURNCMD, p.x, p.y, 0, h, nullptr); DestroyMenu(m);
         if (id >= 200) { nightFrom = id - 200; putS(L"lowkey", L"nightFrom", std::to_wstring(nightFrom).c_str()); bag.clear(); } else if (id >= 100) { dayFrom = id - 100; putS(L"lowkey", L"dayFrom", std::to_wstring(dayFrom).c_str()); bag.clear(); }
-        else if (id) { setPool(id - 1); bool any = false; for (auto& c : cards) if (pool && inPool(c.path)) any = true; if (pool && !any) say(pool == 1 ? L"No favourites yet, so shuffle uses everything until you star some." : pool == 3 ? L"No music scenes found, so shuffle uses everything." : isNight() ? L"The night list is empty, so shuffle uses everything for now. Right-click to add." : L"The day list is empty, so shuffle uses everything for now. Right-click to add."); else if (!shuffle) say(L"Now pick how often to shuffle."); }
+        else if (id) { if (id == 6) { poolFilter = flt; putS(L"lowkey", L"shuffleFilter", (L"\"" + flt.pack() + L"\"").c_str()); id = 5; } setPool(id - 1); bool any = false; for (auto& c : cards) if (pool && inPool(c.path)) any = true; if (pool && !any) say(pool == 1 ? L"No favourites yet, so shuffle uses everything until you star some." : pool == 3 ? L"No music scenes found, so shuffle uses everything." : pool == 4 ? L"Nothing matches that filter, so shuffle uses everything for now." : isNight() ? L"The night list is empty, so shuffle uses everything for now. Right-click to add." : L"The day list is empty, so shuffle uses everything for now. Right-click to add."); else if (!shuffle) say(L"Now pick how often to shuffle."); }
         redraw();
     }
     void click(int id, int i) {
-        focus = -1;
+        focus = -1; if (id != H_SEARCH) { typing = false; if (naming >= 0) endNaming(false); }
         switch (id) {
         case H_CARD: apply(i); break;
         case H_REMOVE: remove(i); break;
@@ -374,7 +405,11 @@ struct UI {
         case H_SHUF: setShuffle(SHUF[i]); say(!i ? L"Shuffle is off." : i == 1 ? L"You'll get a random wallpaper each time Lowkey starts." : std::wstring(L"New wallpaper every ") + (SHUF[i] == 60 ? L"hour" : std::to_wstring(SHUF[i]) + L" minutes") + L", and each time Lowkey starts."); break;
         case H_SHUFNOW: shuffleNow(); break;
         case H_TAB: tab = i; break;
-        case H_VIEW: filter = i; scroll = scrollTo = 0; break;
+        case H_VIEW: flt.type = i; refilter(); break;
+        case H_SEARCH: if (naming < 0) typing = true; break;
+        case H_CHIP: flipChip(i); break;
+        case H_MORE: moreMenu(); break;
+        case H_CLEAR: if (i) flt.find.clear(); else flt = Filter(); refilter(); break;
         case H_STAR: toggleNote(i, 0); break;
         case H_POOL: poolMenu(); break;
         case H_RESET: note(current()).tune = Tune(); applyTune(); tuned(); break;
@@ -390,15 +425,27 @@ struct UI {
     }
     void key(WPARAM k) {
         int n = (int)view.size();
-        if (k == VK_ESCAPE) { DestroyWindow(h); return; }
-        if (k == VK_SPACE) { click(H_PAUSE, 0); return; }
+        if (k == VK_ESCAPE) { if (naming >= 0) endNaming(false); else if (typing || flt.any()) { bool t = typing; typing = false; if (t && flt.find.empty()) redraw(); else { if (t) flt.find.clear(); else flt = Filter(); refilter(); } } else DestroyWindow(h); return; }
+        if (k == VK_BACK && GetKeyState(VK_CONTROL) < 0) { swallow = true; wstring& v = naming >= 0 ? name : flt.find; bool had = !v.empty(); v.clear(); if (had && naming < 0) refilter(); else redraw(); return; }
+        if (naming >= 0) { if (k == VK_RETURN) endNaming(true); return; }
+        if (typing) { if (k == VK_RETURN) { typing = false; focus = n ? 0 : -1; redraw(); return; } if (k != VK_DOWN && k != VK_UP) return; typing = false; }
+        if (k == VK_SPACE) { swallow = true; click(H_PAUSE, 0); return; }
         if (k == VK_RETURN) { if (focus >= 0 && focus < n) apply(view[focus]); return; }
         if (k == VK_DELETE) { if (focus >= 0 && focus < n && cards[view[focus]].path != BUILTIN) remove(view[focus]); return; }
-        if (k == 'F') { if (focus >= 0 && focus < n) toggleNote(view[focus], 0); return; }
+        if (k == 'F' && GetKeyState(VK_CONTROL) >= 0 && focus >= 0 && focus < n) { swallow = true; toggleNote(view[focus], 0); return; }
         if (!n) return;
         int d = k == VK_RIGHT ? 1 : k == VK_LEFT ? -1 : k == VK_DOWN ? cols : k == VK_UP ? -cols : 0; if (!d) return;
         focus = focus < 0 ? 0 : std::max(0, std::min(n - 1, focus + d));
         float top = (focus / cols) * cardH, v = H - gridTop; if (top < scrollTo) scrollTo = top; if (top + cardH > scrollTo + v) scrollTo = top + cardH - v; scrollTo = std::max(0.f, std::min(scrollTo, maxScroll)); animate();
+    }
+    void typed(wchar_t c) {                                       // typing anywhere searches
+        if (swallow) { swallow = false; return; }
+        if (c == 6) { if (naming < 0) typing = true; redraw(); return; }                      // Ctrl+F
+        wstring& v = naming >= 0 ? name : flt.find; wstring was = v;
+        if (c == 8) { if (!v.empty()) v.pop_back(); } 
+        else if (c == 22) { if (OpenClipboard(h)) { if (HANDLE d = GetClipboardData(CF_UNICODETEXT)) if (auto t = (const wchar_t*)GlobalLock(d)) { for (; *t && v.size() < 48; t++) if (*t >= L' ' && *t != L'|' && *t != L'"') v += *t; GlobalUnlock(d); } CloseClipboard(); } }       // Ctrl+V
+        else if (c >= L' ' && c != L'|' && c != L'"' && v.size() < 48) v += c; else return;
+        if (naming < 0) { if (v != was) { typing = true; refilter(); } } else redraw();
     }
     static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l);
     void open();
@@ -415,13 +462,14 @@ LRESULT CALLBACK UI::proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_TIMER: if (w == 1) u->tick(); else { KillTimer(h, 2); u->redraw(); } return 0;
     case WM_MOUSEMOVE: if (!u->tracking) { TRACKMOUSEEVENT t = {sizeof t, TME_LEAVE, h, 0}; TrackMouseEvent(&t); u->tracking = true; } if (u->drag >= 0) u->slide(GET_X_LPARAM(l) / u->sc); else u->hover(GET_X_LPARAM(l) / u->sc, GET_Y_LPARAM(l) / u->sc); return 0;
     case WM_MOUSELEAVE: u->tracking = false; u->hover(-1, -1); return 0;
-    case WM_SETCURSOR: if (LOWORD(l) == HTCLIENT) { SetCursor(LoadCursorW(nullptr, (LPCWSTR)(u->hotId ? IDC_HAND : IDC_ARROW))); return TRUE; } break;
+    case WM_SETCURSOR: if (LOWORD(l) == HTCLIENT) { SetCursor(LoadCursorW(nullptr, (LPCWSTR)(u->hotId == H_SEARCH ? IDC_IBEAM : u->hotId ? IDC_HAND : IDC_ARROW))); return TRUE; } break;
     case WM_LBUTTONDOWN: u->hover(GET_X_LPARAM(l) / u->sc, GET_Y_LPARAM(l) / u->sc); if (u->hotId == H_SLIDE) { u->drag = u->hotI; SetCapture(h); u->slide(GET_X_LPARAM(l) / u->sc); } else u->down = true; return 0;
     case WM_CAPTURECHANGED: if (u->drag >= 0) { u->drag = -1; u->tuned(); } return 0;
     case WM_RBUTTONUP: u->hover(GET_X_LPARAM(l) / u->sc, GET_Y_LPARAM(l) / u->sc); if (u->hotId == H_CARD || u->hotId == H_STAR || u->hotId == H_REMOVE) u->cardMenu(u->hotI); return 0;
     case WM_LBUTTONUP: if (u->drag >= 0) { ReleaseCapture(); return 0; } if (u->down) { u->down = false; u->hover(GET_X_LPARAM(l) / u->sc, GET_Y_LPARAM(l) / u->sc); u->click(u->hotId, u->hotI); } return 0;
     case WM_MOUSEWHEEL: u->scrollTo = std::max(0.f, std::min(u->maxScroll, u->scrollTo - GET_WHEEL_DELTA_WPARAM(w) * 0.9f)); u->animate(); return 0;
-    case WM_KEYDOWN: u->key(w); return 0;
+    case WM_KEYDOWN: u->swallow = false; u->key(w); return 0;
+    case WM_CHAR: u->typed((wchar_t)w); return 0;
     case WM_DROPFILES: { vector<wstring> f; UINT n = DragQueryFileW((HDROP)w, 0xFFFFFFFF, nullptr, 0); for (UINT i = 0; i < n; i++) { wchar_t b[2048]; if (DragQueryFileW((HDROP)w, i, b, 2048)) f.push_back(b); } DragFinish((HDROP)w); addFiles(f); return 0; }
     case WM_THUMB: u->redraw(); return 0;
     case WM_DESTROY: u->thumbs.stop(); DeleteCriticalSection(&u->thumbs.cs); ui = nullptr; delete u; SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1); return 0;
@@ -437,7 +485,7 @@ void UI::open() {
     POINT p; GetCursorPos(&p); MONITORINFO mi = {sizeof mi}; HMONITOR mon = MonitorFromPoint(p, MONITOR_DEFAULTTOPRIMARY); GetMonitorInfoW(mon, &mi);
     HINSTANCE inst = GetModuleHandleW(nullptr); WNDCLASSW c = {}; c.hInstance = inst; c.lpfnWndProc = proc; c.lpszClassName = L"LowkeyUI"; c.hIcon = LoadIconW(inst, MAKEINTRESOURCEW(1)); c.hbrBackground = CreateSolidBrush(RGB(0x14, 0x15, 0x1C)); RegisterClassW(&c);
     HWND nw = CreateWindowExW(0, L"LowkeyUI", APP, WS_OVERLAPPEDWINDOW, mi.rcWork.left, mi.rcWork.top, 400, 300, nullptr, nullptr, inst, nullptr);
-    sc = GetDpiForWindow(nw) / 96.f; int ww = std::min<int>((int)(1060 * sc), mi.rcWork.right - mi.rcWork.left), wh = std::min<int>((int)(880 * sc), mi.rcWork.bottom - mi.rcWork.top);
+    sc = GetDpiForWindow(nw) / 96.f; int ww = std::min<int>((int)(1060 * sc), mi.rcWork.right - mi.rcWork.left), wh = std::min<int>((int)(920 * sc), mi.rcWork.bottom - mi.rcWork.top);
     BOOL dark = TRUE; DwmSetWindowAttribute(nw, 20, &dark, sizeof dark); COLORREF cap = RGB(0x14, 0x15, 0x1C); DwmSetWindowAttribute(nw, 35, &cap, sizeof cap);
     h = nw; autoOn = autostart(); for (int i = 0; i < 4; i++) tog[i] = flag(i) ? 1.f : 0.f;
     fx[0] = reactAudio; fx[1] = reactMouse; fx[2] = fades; updateReady = GetFileAttributesW((dir + L"Lowkey update.exe").c_str()) != INVALID_FILE_ATTRIBUTES && GetTickCount64() - started > 6000;

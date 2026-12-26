@@ -22,7 +22,8 @@ Windows may show a SmartScreen warning because the app isn't code-signed. Choose
 - **Mouse reactions:** fish scatter, lava blobs drift, scenes lean
 - **Multiple monitors:** the same wallpaper on all, one each, or one stretched across
 - **Fits your taskbar:** scenes sit above it and carry on behind it
-- **Shuffle** on startup or on a timer, from everything, favourites, music scenes, or day and night lists
+- **Filters** by type (scenes, music, videos, images), tags, favourites and day or night lists, plus search. Right-click a wallpaper to add your own tags
+- **Shuffle** on startup or on a timer, from everything, favourites, music scenes, day and night lists, or any filter you set up
 - **Per-wallpaper** speed, brightness, colour and tint
 - **Sleeps** when windows cover a monitor, when the PC is locked, and (optionally) during fullscreen games
 
@@ -45,7 +46,7 @@ A scene is one HLSL file. Copy `wallpapers/Lava lamp.hlsl`, edit it and select i
 | `iBand(0..31)` | loudness from bass to treble |
 | `iAudio.w` | 1 while following music, 0 for the built-in beat |
 
-`// scale: 4` renders at a quarter of the resolution, and `// fps: 30` sets the frame rate.
+`// scale: 4` renders at a quarter of the resolution, and `// fps: 30` sets the frame rate. `// tags: animals, snow` sets the tags it can be filtered by.
 
 ## Build
 

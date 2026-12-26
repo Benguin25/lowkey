@@ -1,6 +1,7 @@
 // Crystal Cave - glowing violet crystals around a still pool
 // scale: 4
 // fps: 30
+// tags: blocky, pixel, cozy
 float2 cursor() { return float2(iMouse.x - floor(iResolution.x / 2), iResolution.y - iMouse.y) / (iResolution.y / 270); }
 float h1(float n) { return frac(sin(n * 127.1 + 3.7) * 43758.5453); }
 float h2(float2 p) { return frac(sin(dot(p, float2(127.1, 311.7))) * 43758.5453); }
